@@ -7951,10 +7951,20 @@ the other magpie, `keptBodyRequests`, between `withCaller` and
   that doesn't decode or whose digest differs: 400 with
   `X-Magpie-Dictionary-Miss` before the body reaches the key limit or a
   route, and this side sends it again whole and drops the route's kept
-  bodies. A 415 (a magpie gone back to a version from before) does the
-  same, and the route goes uncompressed until it says it keeps bodies
-  again. A magpie from before this never answers the header, so it is
-  sent every body as before.
+  bodies from before the request (`sentDicts.forgetThrough`). On a miss
+  before decoding (`dict == nil` or bad digest header), `keptBodyRequests`
+  drains up to 64 MB of the unread `dcz` body within 30s (`drainDictMiss`)
+  before writing 400 so the socket stays open instead of closing unread
+  bytes and triggering a TCP RST that hides `X-Magpie-Dictionary-Miss`;
+  only a body over that cap or stalling falls back to `Connection: close`.
+  Against an older peer that still resets the connection or an
+  intermediate proxy that turns that reset into an empty-body 502,
+  `dictSend.after` drops the route's pre-request dictionaries without
+  replaying the turn (leaving any concurrently confirmed dictionary
+  intact) so the next request recovers cleanly. A 415 (a magpie gone back
+  to a version from before) does the same resend, and the route goes
+  uncompressed until it says it keeps bodies again. A magpie from before
+  this never answers the header, so it is sent every body as before.
 - Bounds: bodies up to 48 MB are kept, each for 30 minutes. The other
   magpie keeps 8 per scope, 96 MB per scope and 256 MB in all, the least
   lately used going first; this side 8 per route and 128 MB in all. The

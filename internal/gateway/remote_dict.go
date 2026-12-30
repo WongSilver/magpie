@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -87,6 +88,13 @@ const (
 	// shares goes as a few bytes, and a short system prompt repeated
 	// has one anchor
 	dictShareMin = 1
+	// dictMissDrainBytes is the most unread "dcz" bytes keptBodyRequests
+	// drains before answering 400 with DictMissHeader, so the peer reads
+	// the miss header instead of hitting a TCP RST from closing a socket
+	// with unread data
+	dictMissDrainBytes = 64 << 20
+	// dictMissDrainTimeout bounds how long a dictionary-miss drain may read
+	dictMissDrainTimeout = 30 * time.Second
 )
 
 // dczMagic starts a "dcz" body (RFC 9842 §4.2), before the dictionary's
@@ -411,6 +419,7 @@ type sentBodies struct {
 	routes map[string][]*sentDict // the newest first
 	speaks map[string]bool        // routes whose magpie said it keeps bodies
 	size   int
+	seq    uint64 // monotonic put counter, for forgetThrough
 	now    func() time.Time
 }
 
@@ -419,6 +428,7 @@ type sentDict struct {
 	body []byte
 	at   anchors
 	when time.Time
+	seq  uint64
 }
 
 var sentDicts = newSentBodies()
@@ -428,8 +438,9 @@ func newSentBodies() *sentBodies {
 }
 
 // base is the kept body of route that body shares the most with, nil for
-// none sharing dictShareMin anchors; speaks, whether its magpie keeps bodies.
-func (s *sentBodies) base(route string, at anchors) (best *sentDict, speaks bool) {
+// none sharing dictShareMin anchors; speaks, whether its magpie keeps
+// bodies; seq, the store's put generation at that moment.
+func (s *sentBodies) base(route string, at anchors) (best *sentDict, speaks bool, seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	most := dictShareMin - 1
@@ -441,7 +452,7 @@ func (s *sentBodies) base(route string, at anchors) (best *sentDict, speaks bool
 			best, most = d, v
 		}
 	}
-	return best, s.speaks[route]
+	return best, s.speaks[route], s.seq
 }
 
 func (s *sentBodies) put(route string, d *sentDict) {
@@ -450,6 +461,8 @@ func (s *sentBodies) put(route string, d *sentDict) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.seq++
+	d.seq = s.seq
 	s.speaks[route] = true
 	ds := s.routes[route]
 	for i, o := range ds {
@@ -496,6 +509,31 @@ func (s *sentBodies) forget(route string) {
 	delete(s.routes, route)
 }
 
+// forgetThrough lets go of every kept body on route confirmed at or
+// before seq, leaving dictionaries acknowledged concurrently after it.
+func (s *sentBodies) forgetThrough(route string, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ds := s.routes[route]
+	if len(ds) == 0 {
+		return
+	}
+	kept := ds[:0]
+	for _, d := range ds {
+		if d.seq <= seq {
+			s.size -= len(d.body)
+			continue
+		}
+		kept = append(kept, d)
+	}
+	clear(ds[len(kept):])
+	if len(kept) == 0 {
+		delete(s.routes, route)
+	} else {
+		s.routes[route] = kept
+	}
+}
+
 // unspoken: the route's magpie couldn't read the encoding at all (a
 // magpie gone back to a version from before this): its bodies go as
 // they are until it says again that it keeps them.
@@ -508,11 +546,12 @@ func (s *sentBodies) unspoken(route string) {
 
 // dictSend is one request to a remote magpie and how its body went.
 type dictSend struct {
-	route string
-	body  []byte
-	sum   bodySum
-	at    anchors
-	enc   string // "", "zstd" or "dcz"
+	route   string
+	body    []byte
+	sum     bodySum
+	at      anchors
+	enc     string // "", "zstd" or "dcz"
+	sentSeq uint64
 }
 
 // sendDict puts body on req as it goes to remote magpie p: offered kept,
@@ -528,10 +567,11 @@ func sendDict(p provider.Provider, req *http.Request, body []byte) (*dictSend, i
 	}
 	d := &dictSend{route: prevRoute(p), body: body, sum: sha256.Sum256(body), at: anchorsOf(body)}
 	req.Header.Set(KeepBodyHeader, "dcz")
-	base, speaks := sentDicts.base(d.route, d.at)
+	base, speaks, seq := sentDicts.base(d.route, d.at)
 	if !speaks {
 		return d, len(body)
 	}
+	d.sentSeq = seq
 	if base != nil {
 		if z, err := dczEncode(body, base.body, base.at); err == nil && len(z) < len(body) {
 			provider.SetBody(req, z)
@@ -563,18 +603,44 @@ var plainZstd = zstdidle.New(time.Minute, func() *zstd.Encoder {
 
 func zstdEncode(b []byte) []byte { return plainZstd.EncodeAll(b, make([]byte, 0, len(b)/4+64)) }
 
+// dczConnBroke reports a transport error where a peer or middlebox tore
+// down the connection mid-request before an HTTP status arrived.
+func dczConnBroke(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.Errno(10054)) || // Windows WSAECONNRESET
+		errors.Is(err, syscall.Errno(10053)) || // Windows WSAECONNABORTED
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+type dictPeekBody struct {
+	io.Reader
+	io.Closer
+}
+
+type dictErrReader struct{ err error }
+
+func (e dictErrReader) Read([]byte) (int, error) { return 0, e.err }
+
 // after reads the other magpie's answer to the request: a body it
 // couldn't decode goes again whole, by again; a body it kept is kept
-// here too.
+// here too. Against an older peer that closed without draining, a reset
+// or a proxy's empty-body 502 drops pre-request dictionaries without
+// replaying so the next turn recovers cleanly.
 func (d *dictSend) after(req *http.Request, res *http.Response, err error, again func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	if err != nil || res == nil {
+		if d.enc == "dcz" && res == nil && err != nil && req.Context().Err() == nil && dczConnBroke(err) {
+			sentDicts.forgetThrough(d.route, d.sentSeq)
+		}
 		return res, err
 	}
 	if d.enc != "" && (res.Header.Get(DictMissHeader) != "" || res.StatusCode == http.StatusUnsupportedMediaType) {
 		if res.StatusCode == http.StatusUnsupportedMediaType {
 			sentDicts.unspoken(d.route)
 		} else {
-			sentDicts.forget(d.route)
+			sentDicts.forgetThrough(d.route, d.sentSeq)
 		}
 		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 		res.Body.Close()
@@ -585,6 +651,24 @@ func (d *dictSend) after(req *http.Request, res *http.Response, err error, again
 		d.enc = ""
 		if res, err = again(req); err != nil || res == nil {
 			return res, err
+		}
+	} else if d.enc == "dcz" && res.StatusCode == http.StatusBadGateway && res.Header.Get(KeptBodyHeader) == "" && res.Body != nil {
+		var probe [1]byte
+		n, rerr := io.ReadFull(res.Body, probe[:])
+		if n == 0 && (errors.Is(rerr, io.EOF) || dczConnBroke(rerr)) {
+			sentDicts.forgetThrough(d.route, d.sentSeq)
+			if errors.Is(rerr, io.EOF) {
+				res.Body.Close()
+				res.Body = http.NoBody
+			} else {
+				res.Body = dictPeekBody{dictErrReader{rerr}, res.Body}
+			}
+			return res, nil
+		}
+		if n > 0 {
+			res.Body = dictPeekBody{io.MultiReader(bytes.NewReader(probe[:n]), res.Body), res.Body}
+		} else if rerr != nil {
+			res.Body = dictPeekBody{dictErrReader{rerr}, res.Body}
 		}
 	}
 	for _, v := range res.Header.Values(KeptBodyHeader) {
@@ -693,6 +777,27 @@ func dictOf(ctx context.Context) []byte {
 	return b
 }
 
+// drainDictMiss discards an unread "dcz" body up to dictMissDrainBytes
+// within dictMissDrainTimeout so the HTTP/1.1 connection stays clean for
+// the 400 + DictMissHeader reply instead of sending a TCP RST. When the
+// body exceeds the bound or stalls, it returns false so the caller closes
+// the connection.
+func drainDictMiss(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	if r.ContentLength > dictMissDrainBytes {
+		return false
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(dictMissDrainTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	defer controller.SetReadDeadline(time.Time{})
+	n, err := io.Copy(io.Discard, io.LimitReader(r.Body, dictMissDrainBytes+1))
+	return err == nil && n <= dictMissDrainBytes
+}
+
 // keptBodyRequests keeps the body of another magpie's request that offers
 // it, and decodes one sent "dcz" against a body it kept, before the
 // request's key limit and route read it. Its headers come off every
@@ -722,8 +827,15 @@ func keptBodyRequests(next http.Handler) http.Handler {
 				dict = heldDicts.get(scope, sum)
 			}
 			if want, ok = parseSFBinary(digest); dict == nil || !ok {
-				// before the body is read: nothing of it is used
-				w.Header().Set("Connection", "close")
+				if !drainDictMiss(w, r) {
+					w.Header().Set("Connection", "close")
+					controller := http.NewResponseController(w)
+					controller.SetReadDeadline(time.Now())
+					if r.Body != nil {
+						r.Body.Close()
+					}
+					controller.SetReadDeadline(time.Time{})
+				}
 				miss(errDictMiss.Error())
 				return
 			}

@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -14,6 +16,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -332,6 +336,318 @@ func TestRemoteMagpieLostDictionaryResendsWhole(t *testing.T) {
 	if hop.header(3).Get("Content-Encoding") != "dcz" {
 		t.Fatalf("turn 2 went %q", hop.header(3).Get("Content-Encoding"))
 	}
+}
+
+type trackBody struct {
+	io.ReadCloser
+	read atomic.Int64
+}
+
+func (b *trackBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	return n, err
+}
+
+// A large "dcz" turn whose dictionary the other magpie lost (restart or
+// eviction) used to get Connection: close before its body was read,
+// making the socket send a TCP RST while the client was still writing
+// and hiding DictMissHeader behind a 502 (#11850). Unlike twoMagpies
+// above, this server does not pre-read r.Body before keptBodyRequests
+// runs, and asserts that keptBodyRequests drains the full "dcz" body
+// without forcing Connection: close before answering 400 + DictMissHeader.
+func TestRemoteMagpieLargeDictMissDrainsWithoutReset(t *testing.T) {
+	freshRemoteTurns(t)
+	freshDicts(t)
+	vendor := &hopLog{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vendor.add(r)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"msg_%d","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"answer %d"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`, vendor.n(), vendor.n())
+	}))
+	t.Cleanup(up.Close)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Anthropic: up.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := New().Handler()
+	var remotePosts atomic.Int32
+	var sawDCZ atomic.Int32
+	var dczWireLen atomic.Int64
+	var dczDrained atomic.Int64
+	var dczConnClose atomic.Bool
+
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var tb *trackBody
+		isMiss := false
+		if r.Method == http.MethodPost {
+			remotePosts.Add(1)
+			if strings.EqualFold(r.Header.Get("Content-Encoding"), "dcz") {
+				if sawDCZ.Add(1) == 1 {
+					isMiss = true
+					tb = &trackBody{ReadCloser: r.Body}
+					r.Body = tb
+					dczWireLen.Store(r.ContentLength)
+				}
+			}
+		}
+		h.ServeHTTP(w, r)
+		if isMiss {
+			dczDrained.Store(tb.read.Load())
+			dczConnClose.Store(strings.EqualFold(w.Header().Get("Connection"), "close"))
+		}
+	}))
+	t.Cleanup(remote.Close)
+	if err := provider.Save(provider.Provider{ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset, Key: "rk", Models: []string{"fake/m1"},
+		Chat: remote.URL + "/v1", Responses: remote.URL + "/v1", Anthropic: remote.URL}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseImgs := randomImages(11, 200<<10, 1)
+	turn0 := imageHistory(baseImgs, "first")
+	if rec := askMessages(t, h, turn0); rec.Code != 200 {
+		t.Fatalf("turn 0: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate remote restart/eviction while the client still holds turn0.
+	heldDicts = newKeptBodies()
+
+	// Add 1.5 MiB of incompressible data so the "dcz" wire body itself is
+	// large (> 1 MiB) and would trigger TCP RST if closed unread.
+	bigImgs := append(slices.Clone(baseImgs), randomImages(22, 1536<<10, 1)...)
+	turn1 := imageHistory(bigImgs, "first", "with big screenshot")
+	rec := askMessages(t, h, turn1)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "answer") {
+		t.Fatalf("turn 1 after lost dictionary: %d %s", rec.Code, rec.Body.String())
+	}
+	if wire, drained := dczWireLen.Load(), dczDrained.Load(); wire <= 1<<20 || drained != wire {
+		t.Fatalf("dcz miss drained %d of %d wire bytes; leaving bytes unread triggers TCP RST", drained, wire)
+	}
+	if dczConnClose.Load() {
+		t.Fatalf("dcz miss set Connection: close even though body was within drain limit")
+	}
+	if got := sawDCZ.Load(); got != 1 {
+		t.Fatalf("expected 1 dcz attempt before resend, saw %d", got)
+	}
+	if got := remotePosts.Load(); got != 3 || vendor.n() != 2 {
+		t.Fatalf("remote posts=%d (want 3), vendor=%d (want 2)", got, vendor.n())
+	}
+	sameMessages(t, []byte(vendor.raw(1)), turn1)
+
+	// Turn 1's whole resend was kept, so turn 2 resumes dcz cleanly.
+	turn2 := imageHistory(bigImgs, "first", "with big screenshot", "follow up")
+	if rec := askMessages(t, h, turn2); rec.Code != 200 {
+		t.Fatalf("turn 2: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := sawDCZ.Load(); got != 2 {
+		t.Fatalf("turn 2 did not resume dcz: sawDCZ=%d", got)
+	}
+}
+
+// A dictionary miss whose body declares a length beyond dictMissDrainBytes
+// is not drained: keptBodyRequests closes the connection immediately and
+// still answers 400 + DictMissHeader without reading the body.
+func TestRemoteMagpieDictMissOverDrainCapCloses(t *testing.T) {
+	freshDicts(t)
+	h := keptBodyRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not run on dictionary miss")
+	}))
+	var reads atomic.Int32
+	noRead := io.NopCloser(readFunc(func(p []byte) (int, error) {
+		reads.Add(1)
+		return 0, io.EOF
+	}))
+	req := httptest.NewRequest("POST", "/v1/messages", noRead)
+	req.ContentLength = dictMax * 2 // exceeds dictMissDrainBytes (64 MiB)
+	req.RemoteAddr = "10.0.0.2:1"
+	req.Header.Set("User-Agent", "magpie/0.1.9999")
+	req.Header.Set("Content-Encoding", "dcz")
+	req.Header.Set(availableDictHeader, sfBinary(sha256.Sum256([]byte("missing"))))
+	req.Header.Set(BodyDigestHeader, sfBinary(sha256.Sum256([]byte("body"))))
+	req = req.WithContext(access.WithIdentity(req.Context(), access.Identity{KeyID: "keyA"}))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || rec.Header().Get(DictMissHeader) == "" {
+		t.Fatalf("got %d %v, want 400 + DictMissHeader", rec.Code, rec.Header())
+	}
+	if !strings.EqualFold(rec.Header().Get("Connection"), "close") {
+		t.Fatalf("Connection=%q, want close when over drain cap", rec.Header().Get("Connection"))
+	}
+	if reads.Load() != 0 {
+		t.Fatalf("over-cap body was read %d times, want 0", reads.Load())
+	}
+}
+
+type readFunc func([]byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A "dcz" request hitting an older remote magpie (TCP RST / EOF) or an
+// intermediate proxy that turns that reset into an empty-body 502 must
+// drop every stale dictionary on the route from before the request
+// started, without replaying the request and without dropping a
+// dictionary confirmed concurrently after it started (#11850).
+func TestRemoteMagpieDictResetDropsStaleAndKeepsNewer(t *testing.T) {
+	p := provider.Provider{ID: "office", Preset: provider.RemoteMagpiePreset, Key: "rk", Responses: "https://office.invalid/v1"}
+	makeBody := func(tag string, extra string) []byte {
+		var b strings.Builder
+		for i := range 2500 {
+			fmt.Fprintf(&b, "%s message %d ", tag, i)
+		}
+		return fmt.Appendf(nil, `{"model":"m1","input":"%s","extra":"%s"}`, b.String(), extra)
+	}
+	body1 := makeBody("alpha", "turn1")
+	body2 := makeBody("beta", "turn2")
+	body3 := makeBody("alpha", "turn1-more")
+	body4 := makeBody("beta", "turn2-after")
+
+	type failCase struct {
+		name     string
+		err      error
+		empty502 bool
+	}
+	for _, fc := range []failCase{
+		{"econnreset", os.NewSyscallError("read", syscall.ECONNRESET), false},
+		{"epipe", os.NewSyscallError("write", syscall.EPIPE), false},
+		{"wsaeconnreset", os.NewSyscallError("wsasend", syscall.Errno(10054)), false},
+		{"wsaeconnaborted", os.NewSyscallError("wsasend", syscall.Errno(10053)), false},
+		{"eof", io.EOF, false},
+		{"unexpected_eof", io.ErrUnexpectedEOF, false},
+		{"proxy_empty_502", nil, true},
+	} {
+		t.Run(fc.name, func(t *testing.T) {
+			freshDicts(t)
+			route := prevRoute(p)
+			// Pre-seed two stale dictionaries on this route (e.g. two tabs before a remote restart).
+			sentDicts.put(route, &sentDict{sum: sha256.Sum256(body1), body: body1, at: anchorsOf(body1), when: time.Now()})
+			sentDicts.put(route, &sentDict{sum: sha256.Sum256(body2), body: body2, at: anchorsOf(body2), when: time.Now()})
+
+			s := New()
+			var sent []string
+			s.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				enc := r.Header.Get("Content-Encoding")
+				sent = append(sent, enc)
+				if len(sent) == 1 {
+					if fc.empty502 {
+						return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+					}
+					return nil, fc.err
+				}
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if enc == "zstd" {
+					zr, err := zstd.NewReader(bytes.NewReader(b))
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err = io.ReadAll(zr)
+					zr.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				h := http.Header{"Content-Type": {"application/json"}, KeptBodyHeader: {sfBinary(sha256.Sum256(b))}}
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			})}
+
+			// Call 1: goes as dcz against body1, fails once without replaying.
+			res, err := s.forwardOnce(t.Context(), p, provider.Responses, "/responses", body3, http.Header{})
+			if fc.empty502 {
+				if err != nil || res == nil || res.StatusCode != http.StatusBadGateway {
+					t.Fatalf("empty 502: res=%v err=%v", res, err)
+				}
+				res.Body.Close()
+			} else if res != nil || !errors.Is(err, fc.err) {
+				t.Fatalf("transport error: res=%v err=%v", res, err)
+			}
+			if len(sent) != 1 || sent[0] != "dcz" {
+				t.Fatalf("call 1 sent %q, want single dcz", sent)
+			}
+
+			// Call 2 (matches body2, the OTHER stale dict): must NOT fall into a second dcz failure;
+			// both stale dicts were cleared, so call 2 goes cleanly as zstd and gets re-kept.
+			res, err = s.forwardOnce(t.Context(), p, provider.Responses, "/responses", body4, http.Header{})
+			if err != nil || res == nil || res.StatusCode != 200 {
+				t.Fatalf("call 2: res=%v err=%v", res, err)
+			}
+			res.Body.Close()
+			if len(sent) != 2 || sent[1] != "zstd" {
+				t.Fatalf("call 2 sent %q, want zstd after clearing all stale dicts", sent)
+			}
+
+			// Call 3: re-kept body4 lets dcz resume immediately.
+			res, err = s.forwardOnce(t.Context(), p, provider.Responses, "/responses", body4, http.Header{})
+			if err != nil || res == nil || res.StatusCode != 200 {
+				t.Fatalf("call 3: res=%v err=%v", res, err)
+			}
+			res.Body.Close()
+			if len(sent) != 3 || sent[2] != "dcz" {
+				t.Fatalf("call 3 sent %q, want dcz", sent)
+			}
+		})
+	}
+
+	t.Run("keeps_concurrent_newer_and_ignores_non_empty_502_or_cancel", func(t *testing.T) {
+		freshDicts(t)
+		route := prevRoute(p)
+		sentDicts.put(route, &sentDict{sum: sha256.Sum256(body1), body: body1, at: anchorsOf(body1), when: time.Now()})
+		sentDicts.put("other", &sentDict{sum: sha256.Sum256(body1), body: body1, at: anchorsOf(body1), when: time.Now()})
+
+		// 1. Non-empty 502 (real upstream error): body intact, dicts untouched.
+		req := httptest.NewRequest("POST", "/responses", nil)
+		d, _ := sendDict(p, req, body3)
+		if d == nil || d.enc != "dcz" {
+			t.Fatalf("want dcz, got %+v", d)
+		}
+		errJSON := `{"error":{"message":"upstream temporarily unavailable"}}`
+		res, err := d.after(req, &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(errJSON))}, nil, nil)
+		if err != nil || res == nil || res.StatusCode != http.StatusBadGateway {
+			t.Fatalf("non-empty 502: res=%v err=%v", res, err)
+		}
+		gotBody, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if string(gotBody) != errJSON {
+			t.Fatalf("non-empty 502 body=%q, want %q", gotBody, errJSON)
+		}
+		if len(sentDicts.routes[route]) != 1 {
+			t.Fatalf("non-empty 502 dropped dicts: %d", len(sentDicts.routes[route]))
+		}
+
+		// 2. Context canceled during reset or unrelated ECONNREFUSED: dicts untouched.
+		cctx, cancel := context.WithCancel(t.Context())
+		reqC := httptest.NewRequestWithContext(cctx, "POST", "/responses", nil)
+		dC, _ := sendDict(p, reqC, body3)
+		cancel()
+		dC.after(reqC, nil, syscall.ECONNRESET, nil)
+		if len(sentDicts.routes[route]) != 1 {
+			t.Fatalf("canceled reset dropped dicts: %d", len(sentDicts.routes[route]))
+		}
+		reqR := httptest.NewRequest("POST", "/responses", nil)
+		dR, _ := sendDict(p, reqR, body3)
+		dR.after(reqR, nil, syscall.ECONNREFUSED, nil)
+		if len(sentDicts.routes[route]) != 1 {
+			t.Fatalf("ECONNREFUSED dropped dicts: %d", len(sentDicts.routes[route]))
+		}
+
+		// 3. Concurrent confirmation of a newer dictionary (and even re-confirmation
+		// of body1) after d started must survive when d later resets.
+		reqConc := httptest.NewRequest("POST", "/responses", nil)
+		dConc, _ := sendDict(p, reqConc, body3)
+		sentDicts.put(route, &sentDict{sum: sha256.Sum256(body2), body: body2, at: anchorsOf(body2), when: time.Now()})
+		dConc.after(reqConc, nil, syscall.ECONNRESET, nil)
+		if len(sentDicts.routes[route]) != 1 || sentDicts.routes[route][0].sum != sha256.Sum256(body2) {
+			t.Fatalf("concurrent newer dict lost or stale kept: %d", len(sentDicts.routes[route]))
+		}
+		if len(sentDicts.routes["other"]) != 1 {
+			t.Fatalf("other route affected: %d", len(sentDicts.routes["other"]))
+		}
+	})
 }
 
 // A magpie from before this never says it keeps a body: it is sent every
